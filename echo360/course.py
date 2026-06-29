@@ -1,12 +1,17 @@
 import json
+import os
 import re
 import sys
+import time
 
 import requests
 import selenium
 import logging
 
 from .videos import EchoVideos, EchoCloudVideos
+
+_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".echo360")
+_CACHE_TTL = 86400  # 1 day
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -192,7 +197,26 @@ class EchoCloudCourse(EchoCourse):
     def nice_name(self):
         return self.course_name
 
+    def _cache_path(self):
+        return os.path.join(_CACHE_DIR, "{}.json".format(self._uuid))
+
+    def _load_cache(self):
+        path = self._cache_path()
+        if not os.path.exists(path):
+            return None
+        if time.time() - os.path.getmtime(path) > _CACHE_TTL:
+            return None
+        with open(path) as f:
+            return json.load(f)
+
+    def _save_cache(self, data):
+        os.makedirs(_CACHE_DIR, exist_ok=True)
+        with open(self._cache_path(), "w") as f:
+            json.dump(data, f)
+
     def _get_course_data(self):
+        cached = self._load_cache()
+
         try:
             self.driver.get(self.video_url)
             _LOGGER.debug(
@@ -200,9 +224,7 @@ class EchoCloudCourse(EchoCourse):
                 self.video_url,
                 self._driver.page_source,
             )
-            # use requests to retrieve data
             session = requests.Session()
-            # load cookies
             for cookie in self._driver.get_cookies():
                 session.cookies.set(cookie["name"], cookie["value"])
 
@@ -213,5 +235,14 @@ class EchoCloudCourse(EchoCourse):
             json_str = r.text
         except ValueError as e:
             raise Exception("Unable to retrieve JSON (course_data) from url", e)
-        self.course_data = json.loads(json_str)
+
+        fresh = json.loads(json_str)
+
+        if cached is not None and len(cached.get("data", [])) == len(fresh.get("data", [])):
+            print(">> (Using cached course listing — delete ~/.echo360/{}.json to refresh)".format(self._uuid))
+            self.course_data = cached
+        else:
+            self.course_data = fresh
+            self._save_cache(fresh)
+
         return self.course_data

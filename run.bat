@@ -1,5 +1,5 @@
 @echo off
-set PYTHON=python
+set PYTHON=py
 set VENV_NAME=_echo360venv
 
 cd "%~dp0"

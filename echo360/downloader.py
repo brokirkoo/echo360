@@ -9,7 +9,7 @@ from .echo_exceptions import EchoLoginError
 from .utils import naive_versiontuple, PERSISTENT_SESSION_FOLDER
 
 import pip_ensure_version
-from pick import pick
+
 import selenium
 from selenium import webdriver
 from selenium.webdriver.common.desired_capabilities import DesiredCapabilities
@@ -17,6 +17,35 @@ import selenium.common.exceptions as seleniumException
 import warnings  # hide the warnings of phantomjs being deprecated
 
 warnings.filterwarnings("ignore", category=UserWarning, module="selenium")
+
+
+def _interactive_select(videos):
+    options = [v[0] for v in videos]
+    print("Select video(s) to be downloaded:")
+    for i, name in enumerate(options):
+        print("  [{}] {}".format(i + 1, name))
+    print("Enter numbers separated by commas or ranges, e.g. 1,3,5-7")
+    while True:
+        raw = input("> ").strip()
+        selected = []
+        try:
+            for part in raw.split(","):
+                part = part.strip()
+                if "-" in part:
+                    a, b = part.split("-", 1)
+                    selected.extend(range(int(a) - 1, int(b)))
+                elif part:
+                    selected.append(int(part) - 1)
+            if not selected:
+                print("No selection made, please try again.")
+                continue
+            invalid = [i for i in selected if i < 0 or i >= len(options)]
+            if invalid:
+                print("Invalid numbers: {}".format([i + 1 for i in invalid]))
+                continue
+            return [videos[i] for i in selected]
+        except ValueError:
+            print("Invalid input, please try again.")
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -69,10 +98,19 @@ def build_chrome_driver(
     if not setup_credential:
         opts.add_argument("--headless")
     if persistent_session:
-        folder_path = PERSISTENT_SESSION_FOLDER  # default current dir
+        folder_path = os.path.abspath(PERSISTENT_SESSION_FOLDER)
+        for lock in ["SingletonLock", "SingletonCookie", "SingletonSocket"]:
+            lock_path = os.path.join(folder_path, lock)
+            if os.path.exists(lock_path):
+                os.remove(lock_path)
         opts.add_argument("--user-data-dir={}".format(folder_path))
     opts.add_argument("--window-size=1920x1080")
+    opts.add_argument("--no-sandbox")
+    opts.add_argument("--disable-dev-shm-usage")
     opts.add_argument("user-agent={}".format(user_agent))
+    _CHROME_BINARY = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+    if os.path.isfile(_CHROME_BINARY):
+        opts.binary_location = _CHROME_BINARY
 
     kwargs = dict()
     if selenium_version_ge_4100:
@@ -81,18 +119,22 @@ def build_chrome_driver(
         kwargs["chrome_options"] = opts
 
     if selenium_version_ge_4100:
+        import shutil
         from selenium.webdriver.chrome.service import Service
 
-        service = Service(**kwargs, log_file=log_path)
+        if use_local_binary:
+            from .binary_downloader.chromedriver import ChromedriverDownloader
+            driver_path = ChromedriverDownloader().get_bin()
+        else:
+            driver_path = shutil.which("chromedriver")
+        service = Service(executable_path=driver_path)
         kwargs = dict(
             service=service,
             options=opts,
         )
     else:
         if use_local_binary:
-            # newer selenium helps us to auto-download executable
             from .binary_downloader.chromedriver import ChromedriverDownloader
-
             kwargs["executable_path"] = ChromedriverDownloader().get_bin()
         kwargs.update(
             dict(
@@ -371,16 +413,7 @@ class EchoDownloader(object):
                 )
                 videos_to_be_download.append((filename, sub_video))
         if self.interactive_mode:
-            title = (
-                "Select video(s) to be downloaded (SPACE to mark, ENTER to continue):"
-            )
-            selected = pick(
-                [v[0] for v in videos_to_be_download],
-                title,
-                multiselect=True,
-                min_selection_count=1,
-            )
-            videos_to_be_download = [videos_to_be_download[s[1]] for s in selected]
+            videos_to_be_download = _interactive_select(videos_to_be_download)
 
         print("=" * 60)
         print("    Course: {0}".format(self._course.nice_name))
@@ -393,14 +426,8 @@ class EchoDownloader(object):
 
         downloaded_videos = []
         for filename, video in videos_to_be_download:
-            if video.url is False:
-                print(
-                    ">> Skipping Lecture '{0}' as it says it does "
-                    "not contain any video.".format(filename)
-                )
-            else:
-                if video.download(self._output_dir, filename):
-                    downloaded_videos.insert(0, filename)
+            if video.download(self._output_dir, filename):
+                downloaded_videos.insert(0, filename)
         print(self.success_msg(self._course.course_name, downloaded_videos))
         self._driver.close()
 

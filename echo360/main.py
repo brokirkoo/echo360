@@ -7,15 +7,6 @@ import time
 import selenium
 from datetime import datetime
 
-try:
-    import pick
-except ImportError as e:
-    # check if this is windows, if so install windows curse on the fly
-    if "win32" not in sys.platform:
-        raise e
-    import subprocess
-
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "windows-curses"])
 
 from .echo_exceptions import EchoLoginError
 from .downloader import EchoDownloader
@@ -289,15 +280,15 @@ def main():
         setup_credential = True
     if usingEcho360Cloud:  # for manual --echo360cloud flag
         setup_credential = True
+        persistent_session = True  # save login between runs
+
+    import shutil
 
     def cmd_exists(x):
-        return any(
-            os.access(os.path.join(path, x), os.X_OK)
-            for path in os.environ["PATH"].split(os.pathsep)
-        )
+        return shutil.which(x) is not None
 
-    # NOTE: local binary will always override system PATH binary
-    use_local_binary = True
+    # Always prefer system-installed binary over a locally downloaded one
+    use_local_binary = False
 
     if setup_credential and webdriver_to_use == "phantomjs":
         # setup credentials must use web driver
@@ -325,21 +316,11 @@ def main():
 
     if binary_type:
         binary_downloader = binary_downloader()  # initialise class
-        _LOGGER.debug(
-            "binary_downloader link: %s, bin path: %s",
-            binary_downloader.get_download_link(),
-            binary_downloader.get_bin(),
-        )
-        # First test for existance of localbinary file
-        if not os.path.isfile(binary_downloader.get_bin()):
-            # If failed, then test for existance of global executable in PATH
-            if cmd_exists(binary_type):
-                use_local_binary = False
-                _LOGGER.debug("Using global binary file")
-            else:
-                # None exists, download binary file
-                start_download_binary(binary_downloader, binary_type)
-                _LOGGER.debug("Downloading binary file")
+        if not cmd_exists(binary_type):
+            raise RuntimeError(
+                "No '{}' found in PATH. Please install it and ensure it is on your PATH.".format(binary_type)
+            )
+        _LOGGER.debug("Using system binary: %s", shutil.which(binary_type))
 
     if download_binary:
         start_download_binary(binary_downloader, binary_type, manual=True)
@@ -380,8 +361,9 @@ def main():
         )
     )
     if setup_credential:
+        login_url = "https://moodle.telt.unsw.edu.au/" if "echo360.net.au" in course_hostname else course_hostname
         run_setup_credential(
-            downloader._driver, course_hostname, echo360_cloud=True, manual=manual
+            downloader._driver, login_url, echo360_cloud=True, manual=manual
         )
         try:
             downloader._driver.set_window_size(0, 0)

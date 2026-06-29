@@ -164,7 +164,7 @@ class EchoVideo(object):
         # rename file
         ext = echo360_downloader.result_file_name.split(".")[-1]
         result_full_path = os.path.join(output_dir, "{0}.{1}".format(filename, ext))
-        os.rename(os.path.join(echo360_downloader.result_file_name), result_full_path)
+        os.replace(os.path.join(echo360_downloader.result_file_name), result_full_path)
         return result_full_path
 
     def _download_url_to_dir_request(self, session, url, output_dir, filename):
@@ -247,19 +247,28 @@ class EchoCloudVideo(EchoVideo):
         video_id = "{0}".format(video_json["lesson"]["lesson"]["id"])
         self.video_id = str(video_id)  # cast back to string
 
+        self._url = None  # fetched lazily at download time
+        self._date = self.get_date(video_json)
+        self._title = video_json["lesson"]["lesson"]["name"]
+
+    def _fetch_url(self):
+        if self._url is not None:
+            return
         self._driver.get(self.video_url)
         _LOGGER.debug(
             "Dumping video page at %s: %s", self.video_url, self._driver.page_source
         )
-
-        m3u8_url = self._loop_find_m3u8_url(self.video_url, waitsecond=30)
-        _LOGGER.debug("Found the following urls %s", m3u8_url)
-        self._url = m3u8_url
-
-        self._date = self.get_date(video_json)
-        self._title = video_json["lesson"]["lesson"]["name"]
+        self._url = self._loop_find_m3u8_url(self.video_url, waitsecond=30)
+        _LOGGER.debug("Found the following urls %s", self._url)
 
     def download(self, output_dir, filename, pool_size=50):
+        self._fetch_url()
+        if self._url is False:
+            print(
+                ">> Skipping Lecture '{}' as it does not contain any video.".format(filename)
+            )
+            return False
+
         print("")
         print("-" * 60)
         print('Downloading "{}"'.format(filename))
@@ -267,7 +276,6 @@ class EchoCloudVideo(EchoVideo):
             os.makedirs(output_dir)
 
         session = requests.Session()
-        # load cookies
         for cookie in self._driver.get_cookies():
             session.cookies.set(cookie["name"], cookie["value"])
 
@@ -279,19 +287,27 @@ class EchoCloudVideo(EchoVideo):
             # download_alternative_feeds defaults to False, slice to include only the first one
             urls = urls[:1]
 
+        multi = self.download_alternative_feeds and len(urls) > 1
         final_result = True
         for counter, single_url in enumerate(urls):
-            if self.download_alternative_feeds:
+            if multi:
                 print("- Downloading video feed {}...".format(counter + 1))
-            new_filename = (
-                (filename + str(counter + 1))
-                if self.download_alternative_feeds
-                else filename
-            )
+            new_filename = (filename + str(counter + 1)) if multi else filename
             result = self.download_single(
                 session, single_url, output_dir, new_filename, pool_size
             )
             final_result = final_result and result
+
+        if multi:
+            feed_files = [
+                os.path.join(output_dir, filename + str(i + 1) + ".mp4")
+                for i in range(len(urls))
+            ]
+            existing = [f for f in feed_files if os.path.exists(f)]
+            if len(existing) >= 2:
+                self._combine_side_by_side(
+                    existing, os.path.join(output_dir, filename + ".mp4")
+                )
 
         return final_result
 
@@ -405,6 +421,41 @@ class EchoCloudVideo(EchoVideo):
             return False
         return True
 
+    @staticmethod
+    def _combine_side_by_side(input_files, output_file):
+        print("  > Combining feeds side by side (this may take a few minutes)...")
+        if os.path.exists(output_file):
+            os.remove(output_file)
+        n = len(input_files)
+        # Scale each feed to 720p height (maintaining aspect ratio, width divisible
+        # by 2) before hstack — required because feeds often differ in resolution.
+        scale_parts = ";".join(
+            "[{}:v]scale=-2:720,setsar=1[v{}]".format(i, i) for i in range(n)
+        )
+        stack_inputs = "".join("[v{}]".format(i) for i in range(n))
+        filter_complex = "{};{}hstack=inputs={}[v]".format(scale_parts, stack_inputs, n)
+        try:
+            ff = ffmpy.FFmpeg(
+                global_options="-loglevel error -stats",
+                inputs={f: None for f in input_files},
+                outputs={output_file: [
+                    "-filter_complex", filter_complex,
+                    "-map", "[v]",
+                    "-map", "0:a?",
+                    "-c:v", "libx264",
+                    "-preset", "ultrafast",
+                    "-c:a", "ac3",
+                ]},
+            )
+            ff.run()
+            for f in input_files:
+                os.remove(f)
+            print("Done!")
+        except ffmpy.FFExecutableNotFoundError:
+            print('[WARN] Skipping side-by-side combine because "ffmpeg" not installed.')
+        except ffmpy.FFRuntimeError as e:
+            print("[Error] ffmpeg failed to combine feeds side by side: {}".format(e))
+
     def _loop_find_m3u8_url(self, video_url, waitsecond=15, max_attempts=5):
         def brute_force_get_url(suffix):
             # this is the first method I tried, which sort of works
@@ -417,7 +468,7 @@ class EchoCloudVideo(EchoVideo):
                     urls = set(
                         re.findall(
                             'https://[^,"]*?[.]{}'.format(suffix),
-                            self._driver.page_source.replace("\/", "/"),
+                            self._driver.page_source.replace("\\/", "/"),
                         )
                     )
                     return urls
@@ -496,37 +547,50 @@ class EchoCloudVideo(EchoVideo):
             urls = [obj["s3Url"] for obj in mp4_files]
             if len(urls) == 0:
                 raise ValueError("Cannot find mp4 urls")
-            # usually hd is the last one. so we will sort in reverse order
-            return next(reversed(urls))
+            return list(reversed(urls))
 
         # try different methods in series, first the preferred ones, then the more
         # obscure ones.
         try:
             _LOGGER.debug("Trying from_json_mp4 method")
-            return from_json_mp4()
+            result = from_json_mp4()
+            _LOGGER.debug("from_json_mp4 succeeded: %s", result)
+            return result
         except Exception as e:
-            _LOGGER.debug("Encountered exception: {}".format(e))
+            _LOGGER.debug("from_json_mp4 failed: {}".format(e))
         try:
             _LOGGER.debug("Trying from_json_m3u8 method")
             m3u8urls = from_json_m3u8()
+            _LOGGER.debug("from_json_m3u8 succeeded: %s", m3u8urls)
+            if m3u8urls:
+                # found usable URLs from JSON — skip brute force methods
+                pass
+            else:
+                m3u8urls = set()
         except Exception as e:
-            _LOGGER.debug("Encountered exception: {}".format(e))
-        try:
-            _LOGGER.debug("Trying brute_force_all_mp4 method")
-            return brute_force_get_mp4_url()
-        except Exception as e:
-            _LOGGER.debug("Encountered exception: {}".format(e))
-        try:
-            _LOGGER.debug("Trying brute_force_all_m3u8 method")
-            m3u8urls = brute_force_get_url(suffix="m3u8")
-        except Exception as e:
-            _LOGGER.debug("Encountered exception: {}".format(e))
-            _LOGGER.debug("All methods had been exhausted.")
-            print("Tried all methods to retrieve videos but all had failed!")
-            raise
+            _LOGGER.debug("from_json_m3u8 failed: {}".format(e))
+            m3u8urls = set()
+        if not m3u8urls:
+            try:
+                _LOGGER.debug("Trying brute_force_all_mp4 method")
+                result = brute_force_get_mp4_url()
+                _LOGGER.debug("brute_force_get_mp4_url succeeded: %s", result)
+                return result
+            except Exception as e:
+                _LOGGER.debug("brute_force_get_mp4_url failed: {}".format(e))
+            try:
+                _LOGGER.debug("Trying brute_force_all_m3u8 method")
+                m3u8urls = brute_force_get_url(suffix="m3u8")
+                _LOGGER.debug("brute_force_get_url(m3u8) succeeded: %s", m3u8urls)
+            except Exception as e:
+                _LOGGER.debug("brute_force_get_url(m3u8) failed: {}".format(e))
+                _LOGGER.debug("All methods had been exhausted.")
+                print("Tried all methods to retrieve videos but all had failed!")
+                raise
 
         # find one that has audio + video
-        m3u8urls = [url for url in m3u8urls if url.endswith("av.m3u8")]
+        all_found = list(m3u8urls)
+        m3u8urls = [url for url in all_found if url.endswith("av.m3u8")]
         if len(m3u8urls) == 0:
             print(
                 "No audio+video m3u8 files found! Skipping...\n"
@@ -536,6 +600,12 @@ class EchoCloudVideo(EchoVideo):
                 "If this is your intended behaviour, "
                 "please contact the author."
             )
+            if all_found:
+                print("  [DEBUG] m3u8 URLs that were found (but didn't match 'av.m3u8'):")
+                for u in sorted(all_found):
+                    print("    {}".format(u))
+            else:
+                print("  [DEBUG] No m3u8 URLs were found at all.")
             return False
         # There could exists multiple m3u8 files
         # (e.g. .../s1_av.m3u8, .../s2_av.m3u8, etc.) Probably to refer to
